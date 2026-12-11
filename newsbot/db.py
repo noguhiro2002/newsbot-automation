@@ -5,6 +5,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
@@ -15,12 +16,13 @@ from .models import ArticleDraft, NewsItem, canonicalize_url, normalize_title, s
 
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "newsbot.sqlite"
 SCHEMA_VERSION = 4
+AUTO_APPROVE_WEEKLY_ACTION = "auto_approve_weekly"
 EDITORIAL_REASON_CODES = {
     "high_impact", "technical_novelty", "commercial_signal", "research_infrastructure",
     "safety_or_reliability", "editorial_balance", "event_value", "out_of_scope",
     "low_importance", "duplicate", "stale_or_wrong_date", "insufficient_evidence",
     "event_only_low_value", "source_quality", "too_generic", "already_covered",
-    "needs_more_verification", "defer", "timing_unclear", "search_miss", "other",
+    "needs_more_verification", "defer", "timing_unclear", "search_miss", "politics", "company_news", "other",
 }
 EDITORIAL_DECISIONS = {"accepted", "excluded", "delivery_cancelled", "missed"}
 
@@ -37,7 +39,9 @@ HOLD_REASONS = ("needs_more_verification", "defer", "timing_unclear", "insuffici
 
 
 def editorial_reasons_for_action(action: str) -> tuple[str, ...]:
-    if action in {"weekly", "ready_go", "breaking"}:
+    if action == "weekly":
+        return APPROVAL_REASONS[:-1] + ("politics", "company_news", "other")
+    if action in {"ready_go", "breaking"}:
         return APPROVAL_REASONS
     if action == "reject":
         return REJECTION_REASONS
@@ -687,6 +691,81 @@ class NewsbotStore:
             )
         return after
 
+    @staticmethod
+    def _unreviewed_weekly_rows(conn: sqlite3.Connection, article_ids: list[str]) -> list[sqlite3.Row]:
+        if not article_ids:
+            return []
+        placeholders = ", ".join("?" for _ in article_ids)
+        return conn.execute(
+            f"""
+            SELECT draft.*
+            FROM article_drafts AS draft
+            WHERE draft.id IN ({placeholders}) AND draft.cadence = 'weekly'
+              AND draft.status = 'pending' AND COALESCE(draft.review_message_id, '') = ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM review_actions
+                  WHERE article_id = draft.id AND action_type <> 'submit_review'
+              )
+              AND NOT EXISTS (SELECT 1 FROM editorial_judgments WHERE article_id = draft.id)
+            """,
+            article_ids,
+        ).fetchall()
+
+    def unreviewed_weekly_drafts(self, article_ids: list[str]) -> list[ArticleDraft]:
+        with self.connect() as conn:
+            rows = self._unreviewed_weekly_rows(conn, article_ids)
+        return [self._row_to_draft(row) for row in rows]
+
+    def approve_weekly_automatically(
+        self, draft: ArticleDraft, *, single_stage: bool, scheduled_at: str,
+        example_id: str, reason_codes: tuple[str, ...],
+    ) -> bool:
+        codes = validate_editorial_reasons(reason_codes, action="weekly")
+        status = "final_ready" if single_stage else "approved_weekly"
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = self._unreviewed_weekly_rows(conn, [draft.id])
+            if not rows or self._row_to_draft(rows[0]) != draft:
+                return False
+            now = utc_now()
+            conn.execute(
+                """
+                UPDATE article_drafts
+                SET status = ?, publish_type = 'weekly', scheduled_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, scheduled_at, now, draft.id),
+            )
+            after = replace(draft, status=status, publish_type="weekly", scheduled_at=scheduled_at, updated_at=now)
+            self._insert_review_action(
+                conn, draft.id, "system", AUTO_APPROVE_WEEKLY_ACTION, draft.to_dict(),
+                {**after.to_dict(), "auto_approval": {"example_id": example_id, "reason_codes": list(codes)}},
+            )
+        return True
+
+    def auto_approved_weekly_ids(self, article_ids: list[str]) -> set[str]:
+        if not article_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in article_ids)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT article_id FROM (
+                    SELECT article_id, action_type,
+                           ROW_NUMBER() OVER (PARTITION BY article_id ORDER BY rowid DESC) AS newest
+                    FROM review_actions
+                    WHERE article_id IN ({placeholders})
+                      AND action_type IN (
+                          ?, 'approve_weekly', 'ready_go', 'cancel_weekly', 'cancel_publish',
+                          'hold', 'reject', 'publish_breaking', 'publish_weekly'
+                      )
+                )
+                WHERE newest = 1 AND action_type = ?
+                """,
+                (*article_ids, AUTO_APPROVE_WEEKLY_ACTION, AUTO_APPROVE_WEEKLY_ACTION),
+            ).fetchall()
+        return {str(row["article_id"]) for row in rows}
+
     def adjust_draft_priority(
         self,
         article_id: str,
@@ -790,16 +869,19 @@ class NewsbotStore:
                 )
         return after
 
-    def mark_review_message(self, article_id: str, channel_id: str, message_id: str) -> None:
+    def mark_review_message(
+        self, article_id: str, channel_id: str, message_id: str, *, only_unposted: bool = False,
+    ) -> bool:
         with self.connect() as conn:
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE article_drafts
                 SET review_channel_id = ?, review_message_id = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND (NOT ? OR COALESCE(review_message_id, '') = '')
                 """,
-                (channel_id, message_id, utc_now(), article_id),
+                (channel_id, message_id, utc_now(), article_id, only_unposted),
             )
+        return updated.rowcount == 1
 
     def mark_published(self, article_id: str, channel_id: str, message_id: str, publish_type: str) -> ArticleDraft:
         with self.connect() as conn:
@@ -831,23 +913,34 @@ class NewsbotStore:
         after_json: str | dict[str, Any] | None = None,
     ) -> None:
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO review_actions(
-                    id, article_id, reviewer_user_id, action_type, before_json, after_json, created_at
-                )
-                VALUES(?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    str(uuid.uuid4()),
-                    article_id,
-                    reviewer_user_id,
-                    action_type,
-                    _normalize_json(before_json),
-                    _normalize_json(after_json),
-                    utc_now(),
-                ),
+            self._insert_review_action(conn, article_id, reviewer_user_id, action_type, before_json, after_json)
+
+    @staticmethod
+    def _insert_review_action(
+        conn: sqlite3.Connection,
+        article_id: str,
+        reviewer_user_id: str,
+        action_type: str,
+        before_json: str | dict[str, Any] | None,
+        after_json: str | dict[str, Any] | None,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO review_actions(
+                id, article_id, reviewer_user_id, action_type, before_json, after_json, created_at
             )
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                article_id,
+                reviewer_user_id,
+                action_type,
+                _normalize_json(before_json),
+                _normalize_json(after_json),
+                utc_now(),
+            ),
+        )
 
     def record_feedback(
         self,
@@ -1054,6 +1147,94 @@ class NewsbotStore:
                  domain or None, reviewer_user_id, utc_now(), stable_json(list(codes))),
             )
         return judgment_id
+
+    def weekly_editorial_examples(
+        self, *, topic: str, reviewer_user_ids: frozenset[str], lookback_weeks: int,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        reviewer_ids = sorted(reviewer_user_ids - {"system"})
+        if not reviewer_ids:
+            return []
+        if lookback_weeks < 1:
+            raise ValueError("lookback_weeks must be 1 or greater")
+        end = (now or datetime.now(UTC)).astimezone(UTC)
+        start = end - timedelta(weeks=lookback_weeks)
+        params = (topic, start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"), *reviewer_ids)
+        placeholders = ", ".join("?" for _ in reviewer_ids)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT j.id AS example_id, COALESCE(d.canonical_url, NULLIF(j.canonical_url, ''), j.title) AS article,
+                       j.title, d.category_primary, d.source_name, j.decision, j.reason_codes_json, j.reason_code,
+                       j.created_at AS decided_at, j.rowid AS sequence,
+                       'judgment' AS record_type, j.cadence, NULL AS snapshot
+                FROM editorial_judgments AS j
+                LEFT JOIN article_drafts AS d ON d.id = j.article_id
+                WHERE j.topic = ? AND j.cadence = 'weekly' AND j.created_at BETWEEN ? AND ?
+                  AND j.reviewer_user_id IN ({placeholders})
+                  AND j.decision IN ('accepted', 'excluded', 'delivery_cancelled')
+                  AND (j.decision <> 'accepted' OR COALESCE(d.publish_type, '') <> 'breaking')
+                UNION ALL
+                SELECT a.id, d.canonical_url, COALESCE(NULLIF(d.title_edited, ''), d.title_original),
+                       d.category_primary, d.source_name,
+                       CASE a.action_type
+                           WHEN 'approve_weekly' THEN 'accepted'
+                           WHEN 'ready_go' THEN 'accepted'
+                           WHEN 'hold' THEN 'held'
+                           WHEN 'reject' THEN 'excluded'
+                           ELSE 'delivery_cancelled'
+                       END,
+                       '[]', '', a.created_at, a.rowid, 'action', d.cadence, COALESCE(a.after_json, a.before_json)
+                FROM review_actions AS a
+                JOIN article_drafts AS d ON d.id = a.article_id
+                WHERE d.topic = ? AND a.created_at BETWEEN ? AND ?
+                  AND a.reviewer_user_id IN ({placeholders})
+                  AND a.action_type IN ('approve_weekly', 'ready_go', 'hold', 'reject', 'cancel_weekly', 'cancel_publish')
+                ORDER BY decided_at DESC, sequence DESC
+                """,
+                (*params, *params),
+            ).fetchall()
+
+        latest_by_article: dict[str, dict[str, sqlite3.Row]] = {}
+        for row in rows:
+            if row["record_type"] == "action":
+                try:
+                    snapshot = json.loads(row["snapshot"] or "{}")
+                except json.JSONDecodeError:
+                    snapshot = {}
+                recorded_cadence = snapshot.get("cadence") if isinstance(snapshot, dict) else None
+                if (recorded_cadence or row["cadence"]) != "weekly":
+                    continue
+            latest_by_article.setdefault(row["article"], {}).setdefault(row["record_type"], row)
+        examples: list[dict[str, Any]] = []
+        for latest in list(latest_by_article.values())[:30]:
+            action = latest.get("action")
+            judgment = latest.get("judgment")
+            decision = action if action is not None else latest["judgment"]
+            if judgment is not None and action is not None:
+                matching = action["decision"] == judgment["decision"] or (
+                    action["decision"] == "held" and judgment["decision"] == "excluded"
+                )
+                if judgment["decided_at"] > action["decided_at"] or (
+                    judgment["decided_at"] == action["decided_at"] and matching
+                ):
+                    decision = judgment
+            outcome = decision["decision"]
+            if (
+                outcome == "excluded"
+                and action is not None and action["decision"] == "held"
+                and action["decided_at"] == decision["decided_at"]
+            ):
+                outcome = "held"
+            reason_codes = json.loads(decision["reason_codes_json"])
+            if not reason_codes and decision["reason_code"]:
+                reason_codes = [decision["reason_code"]]
+            examples.append({
+                "id": decision["example_id"], "title": decision["title"], "decision": outcome,
+                "category": decision["category_primary"] or "", "source": decision["source_name"] or "",
+                "reason_codes": reason_codes,
+            })
+        return examples
 
     def editorial_feedback_profile(
         self, *, topic: str, cadence: str, lookback_weeks: int, now: datetime | None = None,

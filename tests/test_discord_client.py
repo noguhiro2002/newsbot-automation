@@ -24,6 +24,13 @@ class DiscordClientTests(unittest.TestCase):
 
         self.assertEqual(client.requests[0]["payload"]["flags"], 4)
 
+    def test_create_message_enforces_a_supplied_nonce(self):
+        client = RecordingDiscordBotClient()
+        client.create_message("channel-1", "Review", nonce="review-1")
+        payload = client.requests[0]["payload"]
+        self.assertEqual(payload["nonce"], "review-1")
+        self.assertTrue(payload["enforce_nonce"])
+
     def test_edit_message_suppresses_embeds_by_default(self):
         client = RecordingDiscordBotClient()
 

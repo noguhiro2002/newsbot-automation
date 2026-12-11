@@ -210,15 +210,18 @@ def render_status_line(draft: ArticleDraft) -> str:
     return label
 
 
-def render_review_message(draft: ArticleDraft) -> str:
+def render_review_message(draft: ArticleDraft, *, auto_approved: bool = False) -> str:
     title = truncate(draft.title_edited or draft.title_original, 300)
     source = f"Source: {draft.source_url}"
+    status = render_status_line(draft)
+    if auto_approved:
+        status += " · Auto-approved"
     header_lines = [
         f"Review Draft #{draft.short_id}",
         "",
         f"Category: {draft.category_primary or 'unknown'}",
         f"Priority: {draft.priority or 'normal'}",
-        f"Status: {render_status_line(draft)}",
+        f"Status: {status}",
     ]
     if draft.scheduled_at:
         header_lines.append(f"Scheduled: {draft.scheduled_at}")

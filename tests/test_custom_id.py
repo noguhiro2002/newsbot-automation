@@ -50,6 +50,19 @@ class CustomIdTests(unittest.TestCase):
         self.assertEqual(parsed.scope, "review")
         self.assertEqual(parsed.action, "publish_digest")
         self.assertEqual(parsed.article_id, "article-123")
+        self.assertIsNone(parsed.preview_hash)
+
+    def test_publish_digest_button_carries_the_preview_hash(self):
+        article_id = "00000000-0000-4000-a000-000000000000"
+        preview_hash = "ab" * 12
+        components = final_digest_components(article_id, preview_hash=preview_hash)
+        custom_id = components[0]["components"][1]["custom_id"]
+        parsed = parse_custom_id(custom_id)
+        self.assertLessEqual(len(custom_id), 100)
+        self.assertEqual(parsed.article_id, article_id)
+        self.assertEqual(parsed.preview_hash, preview_hash)
+        with self.assertRaises(ValueError):
+            parse_custom_id(f"nb:review:weekly:{article_id}:{preview_hash}")
 
     def test_parse_reorder_digest_custom_id(self):
         value = build_review_custom_id("reorder_digest", "article-123")

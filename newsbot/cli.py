@@ -3,13 +3,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import DEFAULT_CONFIG_PATH, PROJECT_ROOT, load_config, load_discord_settings, resolve_project_path, weekly_review_mode
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    PROJECT_ROOT,
+    auto_approve_weekly_enabled,
+    feedback_lookback_weeks,
+    load_config,
+    load_discord_settings,
+    resolve_project_path,
+    weekly_review_mode,
+)
 from .db import DEFAULT_DB_PATH, NewsbotStore
-from .discord_bot import run_bot
+from .discord_bot import format_schedule, next_weekly_publish_at, run_bot
 from .discord_client import DiscordApiError, DiscordBotClient
 from .feedback import feedback_components
 from .missed_item import (
@@ -17,7 +27,7 @@ from .missed_item import (
     record_researched_missed_item,
     research_missed_item_with_codex,
 )
-from .models import NewsPayload
+from .models import ArticleDraft, NewsPayload, sha256_text
 from .notifiers import NotificationError, send_discord, send_x_post
 from .ranking import REVIEW_MAX_ITEMS, rank_news_items
 from .render import (
@@ -28,7 +38,15 @@ from .render import (
     render_weekly_digest_overview,
     order_weekly_drafts,
 )
-from .review import final_digest_components, final_weekly_components, review_components, weekly_batches
+from .review import (
+    digest_preview_hash,
+    final_digest_components,
+    final_selected_components,
+    final_weekly_components,
+    review_components,
+    weekly_batches,
+)
+from .weekly_approval import select_weekly_approvals
 
 
 def load_dotenv(path: str | Path = ".env") -> None:
@@ -81,6 +99,61 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _auto_approve_submitted_drafts(
+    store: NewsbotStore, topic: str, article_ids: list[str], reviewer_user_ids: frozenset[str],
+) -> int:
+    try:
+        eligible = store.unreviewed_weekly_drafts(article_ids)
+        if not eligible:
+            return 0
+        examples = store.weekly_editorial_examples(
+            topic=topic, reviewer_user_ids=reviewer_user_ids, lookback_weeks=feedback_lookback_weeks(),
+        )
+        approvals = select_weekly_approvals(eligible, examples)
+        if not approvals:
+            return 0
+        single_stage = weekly_review_mode() == "single_stage"
+        scheduled_at = format_schedule(next_weekly_publish_at())
+    except (OSError, OverflowError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        print(f"submit-review: using manual review after automatic selection failed: {exc}", file=sys.stderr)
+        return 0
+
+    approved_count = 0
+    for draft in eligible:
+        approval = approvals.get(draft.id)
+        if approval is None:
+            continue
+        try:
+            if store.approve_weekly_automatically(
+                draft, single_stage=single_stage, scheduled_at=scheduled_at,
+                example_id=approval.example_id, reason_codes=approval.reason_codes,
+            ):
+                approved_count += 1
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"submit-review: leaving draft {draft.short_id} for manual review: {exc}", file=sys.stderr)
+    return approved_count
+
+
+def _submitted_review_components(draft: ArticleDraft) -> list[dict[str, object]]:
+    if draft.status == "final_ready":
+        return final_selected_components(draft.id, single_stage=weekly_review_mode() == "single_stage")
+    if draft.status == "ready_weekly":
+        return final_weekly_components(draft.id)
+    excluded = {
+        "held": {"hold"},
+        "rejected": {"reject"},
+        "published": {"weekly", "rewrite", "breaking", "hold", "reject"},
+    }.get(draft.status)
+    return review_components(draft.id, include_cancel=draft.status == "approved_weekly", exclude=excluded)
+
+
+def _submitted_review_content(store: NewsbotStore, draft: ArticleDraft) -> str:
+    auto_approved = draft.status in {"approved_weekly", "ready_weekly", "final_ready"} and bool(
+        store.auto_approved_weekly_ids([draft.id])
+    )
+    return render_review_message(draft, auto_approved=auto_approved)
+
+
 def cmd_submit_review(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     payload = validate_payload_against_config(args)
@@ -102,38 +175,67 @@ def cmd_submit_review(args: argparse.Namespace) -> int:
     preference_profile = store.audience_preference_profile(topic=payload.topic, cadence=payload.cadence)
     review_limit = min(config.max_items, REVIEW_MAX_ITEMS)
     selected_items = rank_news_items(payload.items, preference_profile=preference_profile, limit=review_limit)
+    auto_approve = not args.dry_run and payload.cadence == "weekly" and auto_approve_weekly_enabled()
 
+    article_ids: dict[str, None] = {}
     for item in selected_items:
         try:
-            draft, is_new = store.create_or_update_draft_from_item(payload.topic, payload.cadence, item)
-            should_submit = is_new or not draft.review_message_id
-            if not should_submit:
+            draft, _ = store.create_or_update_draft_from_item(payload.topic, payload.cadence, item)
+            if draft.review_message_id or draft.id in article_ids:
                 skipped += 1
                 continue
+            article_ids[draft.id] = None
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"submit-review: failed for item '{item.title}': {exc}", file=sys.stderr)
 
-            rendered = render_review_message(draft)
-            if args.dry_run:
-                print(rendered)
+    if auto_approve:
+        approved_count = _auto_approve_submitted_drafts(
+            store, payload.topic, list(article_ids), settings.reviewer_user_ids,
+        )
+        print(f"Automatically approved weekly drafts: {approved_count}")
+
+    for article_id in article_ids:
+        try:
+            draft = store.get_draft(article_id)
+            if draft is None or draft.review_message_id:
+                skipped += 1
+                continue
+            if client is None:
+                print(render_review_message(draft))
                 print("")
             else:
+                rendered = _submitted_review_content(store, draft)
                 response = client.create_message(
                     settings.review_channel_id,
                     rendered,
-                    components=review_components(draft.id),
+                    components=_submitted_review_components(draft),
+                    nonce=sha256_text(f"submit_review:{settings.review_channel_id}:{draft.id}")[:25],
                 )
-                store.mark_review_message(draft.id, settings.review_channel_id, str(response["id"]))
-            latest = store.get_draft(draft.id)
+                message_id = str(response["id"])
+                if not store.mark_review_message(draft.id, settings.review_channel_id, message_id, only_unposted=True):
+                    skipped += 1
+                    continue
+            latest = store.get_draft(article_id)
             if latest is not None:
                 store.record_review_action(
-                    draft.id,
+                    article_id,
                     "system",
                     "submit_review",
                     after_json=latest.to_dict(),
                 )
+                if client is not None and latest.review_message_id == message_id and (
+                    latest.status != draft.status or response.get("content", rendered) != rendered
+                ):
+                    # An approval may have landed before the first card reached Discord.
+                    client.edit_message(
+                        settings.review_channel_id, message_id, _submitted_review_content(store, latest),
+                        components=_submitted_review_components(latest),
+                    )
             created += 1
         except Exception as exc:  # noqa: BLE001
             failed += 1
-            print(f"submit-review: failed for item '{item.title}': {exc}", file=sys.stderr)
+            print(f"submit-review: failed for draft '{article_id}': {exc}", file=sys.stderr)
 
     print(f"Submitted review drafts: created={created}, skipped={skipped}, failed={failed}")
     print(f"Review channel: {settings.review_channel_id or '(dry-run)'}")
@@ -184,6 +286,8 @@ def cmd_publish_weekly(args: argparse.Namespace) -> int:
     store = NewsbotStore(args.db)
     store.init()
     drafts = store.list_approved_weekly(args.topic, args.cadence)
+    automatically_approved = store.auto_approved_weekly_ids([draft.id for draft in drafts])
+    drafts = [draft for draft in drafts if draft.id not in automatically_approved]
 
     if not args.dry_run:
         if not settings.bot_token:
@@ -300,7 +404,7 @@ def cmd_prepare_weekly_publish(args: argparse.Namespace) -> int:
             else:
                 client.create_message(
                     settings.review_channel_id, message_text,
-                    components=final_digest_components(batch[0].id),
+                    components=final_digest_components(batch[0].id, preview_hash=digest_preview_hash(batch)),
                 )
         print("Prepared weekly final reviews: prepared=0, failed=0")
         print(f"Prepared final digest preview: prepared={len(batches)}, failed=0")
@@ -321,7 +425,7 @@ def cmd_prepare_weekly_publish(args: argparse.Namespace) -> int:
             message_text = (
                 f"Final Weekly Review #{index}\n"
                 "Choose Publish, Edit Draft, or Cancel. After all items are judged, Reorder and Publish Digest will appear.\n\n"
-                + render_review_message(updated)
+                + render_review_message(updated, auto_approved=bool(store.auto_approved_weekly_ids([updated.id])))
             )
             if args.dry_run:
                 print(message_text)
@@ -344,7 +448,7 @@ def cmd_prepare_weekly_publish(args: argparse.Namespace) -> int:
 
 
 def cmd_run_discord_bot(args: argparse.Namespace) -> int:
-    run_bot(args.db)
+    run_bot(args.db, config_path=args.config)
     return 0
 
 
