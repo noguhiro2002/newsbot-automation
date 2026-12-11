@@ -10,7 +10,9 @@ from pathlib import Path
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-from .config import DEFAULT_CONFIG_PATH, PROJECT_ROOT, DiscordSettings, load_discord_settings, weekly_review_mode
+from .config import (
+    DEFAULT_CONFIG_PATH, PROJECT_ROOT, DiscordSettings, load_discord_settings, resolve_project_path, weekly_review_mode,
+)
 from .db import NewsbotStore, editorial_reasons_for_action, validate_editorial_reasons
 from .discord_client import parse_message_interval
 from .feedback import INTERESTED_EMOJI, record_interested_feedback
@@ -26,7 +28,14 @@ from .render import (
     render_weekly_digest_overview,
     order_weekly_drafts,
 )
-from .review import build_feedback_custom_id, build_review_custom_id, weekly_batches
+from .review import (
+    build_feedback_custom_id,
+    build_review_custom_id,
+    digest_preview_hash,
+    final_selected_actions,
+    parse_custom_id,
+    weekly_batches,
+)
 from .source_check import SourceCheckResult, check_source_with_codex
 
 try:
@@ -341,25 +350,18 @@ if discord is not None:
     class FinalSelectedView(discord.ui.View):
         def __init__(self, article_id: str, *, single_stage: bool = False):
             super().__init__(timeout=None)
-            actions: list[tuple[str, str, discord.ButtonStyle]] = [
-                ("edit", "Edit Draft", discord.ButtonStyle.secondary),
-                ("rewrite", "Rewrite Draft", discord.ButtonStyle.secondary),
-                ("cancel_publish", "Cancel", discord.ButtonStyle.danger),
-            ]
-            if single_stage:
-                actions.insert(0, ("preview_digest", "Preview Digest", discord.ButtonStyle.success))
-            for index, (action, label, style) in enumerate(actions):
+            for action, style, label in final_selected_actions(single_stage=single_stage):
                 self.add_item(
                     discord.ui.Button(
                         label=label,
-                        style=style,
+                        style=discord.ButtonStyle(style),
                         custom_id=build_review_custom_id(action, article_id),
-                        row=0 if index < 5 else 1,
+                        row=0,
                     )
                 )
 
     class DigestPublishView(discord.ui.View):
-        def __init__(self, article_id: str):
+        def __init__(self, article_id: str, *, preview_hash: str | None = None):
             super().__init__(timeout=None)
             self.add_item(
                 discord.ui.Button(
@@ -372,7 +374,7 @@ if discord is not None:
                 discord.ui.Button(
                     label="Publish Digest",
                     style=discord.ButtonStyle.success,
-                    custom_id=build_review_custom_id("publish_digest", article_id),
+                    custom_id=build_review_custom_id("publish_digest", article_id, preview_hash=preview_hash),
                 )
             )
 
@@ -395,22 +397,40 @@ if discord is not None:
             self.article_id = article_id
             self.action = action
             codes = editorial_reasons_for_action(action)
-            self.reason_groups = []
-            for offset in range(0, len(codes), 10):
-                options = codes[offset:offset + 10]
-                group = discord.ui.CheckboxGroup(
-                    required=len(codes) <= 10,
-                    min_values=1 if len(codes) <= 10 else 0,
-                    max_values=len(options),
-                    options=[discord.CheckboxGroupOption(label=code, value=code) for code in options],
+            self.reason_inputs: list[discord.ui.Select | discord.ui.CheckboxGroup] = []
+            if action == "weekly":
+                descriptions = {
+                    "politics": "Political or policy news relevant to this field",
+                    "company_news": "Significant news about a leading company in this field",
+                }
+                reason_select = discord.ui.Select(
+                    placeholder="Select one or more",
+                    required=True,
+                    min_values=1,
+                    max_values=len(codes),
+                    options=[
+                        discord.SelectOption(label=code, value=code, description=descriptions.get(code))
+                        for code in codes
+                    ],
                 )
-                self.reason_groups.append(group)
-                self.add_item(discord.ui.Label(
-                    text="Reasons (select one or more)" if offset == 0 else "More reasons",
-                    component=group,
-                ))
+                self.reason_inputs.append(reason_select)
+                self.add_item(discord.ui.Label(text="Reasons", component=reason_select))
+            else:
+                for offset in range(0, len(codes), 10):
+                    options = codes[offset:offset + 10]
+                    group = discord.ui.CheckboxGroup(
+                        required=len(codes) <= 10,
+                        min_values=1 if len(codes) <= 10 else 0,
+                        max_values=len(options),
+                        options=[discord.CheckboxGroupOption(label=code, value=code) for code in options],
+                    )
+                    self.reason_inputs.append(group)
+                    self.add_item(discord.ui.Label(
+                        text="Reasons (select one or more)" if offset == 0 else "More reasons",
+                        component=group,
+                    ))
             self.note = discord.ui.TextInput(
-                style=discord.TextStyle.paragraph,
+                style=discord.TextStyle.short if action == "weekly" else discord.TextStyle.paragraph,
                 required=False,
                 max_length=500,
             )
@@ -419,10 +439,11 @@ if discord is not None:
         async def on_submit(self, interaction: discord.Interaction) -> None:
             if not await self.bot._require_reviewer(interaction):
                 return
+            note = str(self.note.value).strip()
             try:
                 reason_codes = validate_editorial_reasons(
-                    [code for group in self.reason_groups for code in group.values],
-                    str(self.note.value).strip(), action=self.action,
+                    [code for item in self.reason_inputs for code in item.values],
+                    note, action=self.action,
                 )
             except ValueError as exc:
                 await interaction.response.send_message(str(exc), ephemeral=True)
@@ -432,7 +453,7 @@ if discord is not None:
                 interaction,
                 self.article_id,
                 reason_codes=reason_codes,
-                reason_note=str(self.note.value).strip(),
+                reason_note=note,
             )
 
     class BreakingConfirmView(discord.ui.View):
@@ -687,12 +708,15 @@ if discord is not None:
             self.bot.schedule_refresh_review_message(self.article_id)
 
     class NewsbotDiscordBot(discord.Client):
-        def __init__(self, *, store: NewsbotStore, settings: DiscordSettings):
+        def __init__(
+            self, *, store: NewsbotStore, settings: DiscordSettings, config_path: str | Path = DEFAULT_CONFIG_PATH,
+        ):
             intents = discord.Intents.none()
             intents.guilds = True
             super().__init__(intents=intents)
             self.store = store
             self.settings = settings
+            self.config_path = resolve_project_path(config_path).resolve()
             self.weekly_review_mode = weekly_review_mode()
             self.tree = discord.app_commands.CommandTree(self)
             self.discord_message_interval_seconds = parse_message_interval(
@@ -813,7 +837,11 @@ if discord is not None:
             elif custom_id.startswith("nb:review:ready_go:"):
                 await self._handle_ready_go(interaction, custom_id.rsplit(":", 1)[-1])
             elif custom_id.startswith("nb:review:publish_digest:"):
-                await self._handle_publish_digest(interaction, custom_id.rsplit(":", 1)[-1])
+                try:
+                    parsed = parse_custom_id(custom_id)
+                except ValueError:
+                    return
+                await self._handle_publish_digest(interaction, parsed.article_id, preview_hash=parsed.preview_hash)
             elif custom_id.startswith("nb:review:reorder_digest:"):
                 await self._handle_reorder_digest(interaction, custom_id.rsplit(":", 1)[-1])
             elif custom_id.startswith("nb:review:priority_top:"):
@@ -851,7 +879,13 @@ if discord is not None:
             if channel is None:
                 channel = await self.fetch_channel(int(draft.review_channel_id))
             message = await channel.fetch_message(int(draft.review_message_id))
-            await message.edit(content=render_review_message(draft), view=self.review_view_for_draft(draft), suppress=True)
+            auto_approved = draft.status in {"approved_weekly", "ready_weekly", "final_ready"} and bool(
+                await self.db_call(self.store.auto_approved_weekly_ids, [draft.id])
+            )
+            await message.edit(
+                content=render_review_message(draft, auto_approved=auto_approved),
+                view=self.review_view_for_draft(draft), suppress=True,
+            )
 
         async def refresh_all_review_messages(self) -> tuple[int, int]:
             drafts = await self.db_call(self.store.list_review_message_drafts)
@@ -1061,8 +1095,8 @@ if discord is not None:
             started_at = datetime.now(WEEKLY_PUBLISH_TZ)
             command = build_review_collection_command(
                 request,
-                db_path=self.store.path,
-                config_path=DEFAULT_CONFIG_PATH,
+                db_path=self.store.path.resolve(),
+                config_path=self.config_path,
             )
             status_message = await self.send_channel_message(
                 channel,
@@ -1171,7 +1205,8 @@ if discord is not None:
                         + render_weekly_digest_overview(batch)
                     )
                     await self.send_channel_message(
-                        channel, content, view=DigestPublishView(batch[0].id), suppress_embeds=True,
+                        channel, content, view=DigestPublishView(batch[0].id, preview_hash=digest_preview_hash(batch)),
+                        suppress_embeds=True,
                     )
                 return 0, 0, len(batches)
 
@@ -1187,11 +1222,12 @@ if discord is not None:
                         publish_type="weekly",
                         scheduled_at=draft.scheduled_at or None,
                     )
+                    auto_approved = bool(await self.db_call(self.store.auto_approved_weekly_ids, [updated.id]))
                     content = (
                         f"Final Weekly Review #{index}\n"
                         "Choose Publish, Edit Draft, or Cancel. After all items are judged, "
                         "Reorder and Publish Digest will appear.\n\n"
-                        + render_review_message(updated)
+                        + render_review_message(updated, auto_approved=auto_approved)
                     )
                     message = await self.send_channel_message(
                         channel,
@@ -1347,7 +1383,7 @@ if discord is not None:
             await self.send_channel_message(
                 channel,
                 content,
-                view=DigestPublishView(final_ready[0].id),
+                view=DigestPublishView(final_ready[0].id, preview_hash=digest_preview_hash(final_ready)),
                 suppress_embeds=True,
             )
 
@@ -1437,16 +1473,25 @@ if discord is not None:
             topic: str,
             cadence: str,
             scheduled_at: str,
-        ) -> int:
+            *,
+            preview_hash: str | None = None,
+        ) -> int | None:
             # Keep publication on the same order that was read from the DB.
             # A reorder waiting for publication will then see a stale snapshot.
             async with self._digest_order_lock:
-                return await self._publish_weekly_digest_locked(interaction, topic, cadence, scheduled_at)
+                return await self._publish_weekly_digest_locked(interaction, topic, cadence, scheduled_at, preview_hash)
 
         async def _publish_weekly_digest_locked(
             self, interaction: discord.Interaction, topic: str, cadence: str, scheduled_at: str,
-        ) -> int:
+            preview_hash: str | None,
+        ) -> int | None:
             drafts = await self.db_call(self.store.list_final_ready_weekly_batch, topic, cadence, scheduled_at)
+            if preview_hash is not None:
+                if preview_hash != digest_preview_hash(drafts):
+                    return None
+            elif await self.db_call(self.store.auto_approved_weekly_ids, [draft.id for draft in drafts]):
+                # Old preview buttons cannot prove that these drafts were shown.
+                return None
             if not drafts:
                 return 0
 
@@ -1499,7 +1544,9 @@ if discord is not None:
                 self.schedule_refresh_review_message(queued_draft.id)
             return published_count
 
-        async def _handle_publish_digest(self, interaction: discord.Interaction, article_id: str) -> None:
+        async def _handle_publish_digest(
+            self, interaction: discord.Interaction, article_id: str, *, preview_hash: str | None = None,
+        ) -> None:
             if not await self._require_reviewer(interaction):
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1517,7 +1564,12 @@ if discord is not None:
                     ephemeral=True,
                 )
                 return
-            published_count = await self._publish_weekly_digest(interaction, draft.topic, draft.cadence, draft.scheduled_at)
+            published_count = await self._publish_weekly_digest(
+                interaction, draft.topic, draft.cadence, draft.scheduled_at, preview_hash=preview_hash,
+            )
+            if published_count is None:
+                await interaction.followup.send("This preview is out of date. Prepare a new digest preview.", ephemeral=True)
+                return
             if published_count == 0:
                 await interaction.followup.send("No published items selected.", ephemeral=True)
                 return
@@ -1725,7 +1777,7 @@ if discord is not None:
             task.add_done_callback(self._log_background_error)
 
 
-async def _run_bot_async(db_path: str) -> None:
+async def _run_bot_async(db_path: str, config_path: str | Path = DEFAULT_CONFIG_PATH) -> None:
     if discord is None:
         raise RuntimeError(
             "discord.py is not installed. Install project dependencies, including discord.py>=2.4.0."
@@ -1741,7 +1793,7 @@ async def _run_bot_async(db_path: str) -> None:
 
     store = NewsbotStore(db_path)
     store.init()
-    bot = NewsbotDiscordBot(store=store, settings=settings)
+    bot = NewsbotDiscordBot(store=store, settings=settings, config_path=config_path)
 
     discord.utils.setup_logging()
 
@@ -1773,5 +1825,5 @@ async def _run_bot_async(db_path: str) -> None:
             await bot.close()
 
 
-def run_bot(db_path: str) -> None:
-    asyncio.run(_run_bot_async(db_path))
+def run_bot(db_path: str, *, config_path: str | Path = DEFAULT_CONFIG_PATH) -> None:
+    asyncio.run(_run_bot_async(db_path, config_path))

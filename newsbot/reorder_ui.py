@@ -8,6 +8,7 @@ import discord
 
 from .models import ArticleDraft
 from .render import order_weekly_drafts, render_weekly_digest_overview, truncate, weekly_digest_section
+from .review import digest_preview_hash
 
 if TYPE_CHECKING:
     from .discord_bot import NewsbotDiscordBot
@@ -203,7 +204,7 @@ class ReorderDigestView(discord.ui.View):
                     content="Final digest is ready.\n"
                     "Review the order below. Use Reorder if needed, then click Publish Digest.\n\n"
                     + render_weekly_digest_overview(updated),
-                    view=DigestPublishView(updated[0].id), suppress=True,
+                    view=DigestPublishView(updated[0].id, preview_hash=digest_preview_hash(updated)), suppress=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except Exception:

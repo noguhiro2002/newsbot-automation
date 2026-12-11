@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from newsbot.config import DEFAULT_CONFIG_PATH
 from newsbot.models import NewsPayload
 from scripts.generate_payload_openai import main, select_review_items, validate_payload_dict
 
@@ -95,12 +96,22 @@ class EmptyGenerationTests(unittest.TestCase):
 
     def test_nonempty_result_still_validates_and_submits(self):
         payload = {**self.payload, "items": [{"title": "News", "summary": "Summary", "url": "https://example.com/news"}]}
+        config_path = self.path / "custom.json"
+        config_path.write_bytes(DEFAULT_CONFIG_PATH.read_bytes())
         with patch("scripts.generate_payload_openai.run_codex", return_value=json.dumps(payload)), patch(
             "scripts.generate_payload_openai.run_newsbot_command", return_value=0,
         ) as command, patch("scripts.generate_payload_openai.write_last_run") as state:
-            self.assertEqual(main(self.args + ["--single-agent", "--submit-review"]), 0)
-            self.assertEqual(command.call_args_list[0].args[0], ["validate-payload", "--input", str(self.output)])
-            self.assertEqual(command.call_args_list[1].args[0], ["submit-review", "--input", str(self.output)])
+            self.assertEqual(main(self.args + [
+                "--single-agent", "--submit-review", "--config", str(config_path), "--codex-model", "example-model",
+            ]), 0)
+            self.assertEqual(command.call_args_list[0].args[0], [
+                "--config", str(config_path), "validate-payload", "--input", str(self.output),
+            ])
+            self.assertEqual(command.call_args_list[1].args[0], [
+                "--config", str(config_path), "--db", str(self.path / "db.sqlite"),
+                "submit-review", "--input", str(self.output),
+            ])
+            self.assertEqual(command.call_args_list[1].kwargs["env"]["NEWSBOT_CODEX_MODEL"], "example-model")
             state.assert_called_once()
 
 
