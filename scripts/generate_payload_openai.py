@@ -20,7 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from newsbot.config import DEFAULT_CONFIG_PATH, load_config, resolve_project_path
+from newsbot.config import DEFAULT_CONFIG_PATH, feedback_lookback_weeks, load_config, resolve_project_path
 from newsbot.codex_env import codex_subprocess_env
 from newsbot.db import DEFAULT_DB_PATH, NewsbotStore
 from newsbot.feed_discovery import collect_feed_candidates, load_feed_sources
@@ -59,7 +59,6 @@ DISCOVERY_MODES = {"structured", "broad", "feed", "api"}
 CONFIDENCE_LABEL_VALUES = {"low": 0.4, "medium": 0.65, "high": 0.85}
 CONTENT_KINDS = {"news", "event_announcement", "event_occurrence", "post_event_report", "official_resurfacing"}
 DATE_BASES = {"publication", "event", "report", "resurfacing"}
-DEFAULT_FEEDBACK_LOOKBACK_WEEKS = 12
 EVENT_SCHEMA_INSTRUCTIONS = """
 
 ## Mandatory content kind and date fields
@@ -520,25 +519,6 @@ def phase_4_llm_batch_size(explicit_batch_size: int | None) -> int:
                 f"NEWSBOT_PHASE_4_LLM_BATCH_SIZE must be an integer: {env_value}"
             ) from exc
     return DEFAULT_PHASE_4_LLM_BATCH_SIZE
-
-
-def feedback_lookback_weeks(explicit_value: int | None = None) -> int:
-    """Resolve feedback window using future-compatible CLI > env > default precedence."""
-    if explicit_value is not None:
-        value: Any = explicit_value
-        source = "CLI"
-    else:
-        raw = os.getenv("NEWSBOT_FEEDBACK_LOOKBACK_WEEKS", "").strip()
-        if not raw:
-            return DEFAULT_FEEDBACK_LOOKBACK_WEEKS
-        value = raw
-        source = "NEWSBOT_FEEDBACK_LOOKBACK_WEEKS"
-    if isinstance(value, bool) or not str(value).isdigit():
-        raise ValueError(f"{source} must be an integer of 1 or greater; got: {value}")
-    weeks = int(value)
-    if weeks < 1:
-        raise ValueError(f"{source} must be an integer of 1 or greater; got: {value}")
-    return weeks
 
 
 def lab_automation_prompt_dir(template_dir: Path = PROMPT_TEMPLATE_DIR) -> Path:
@@ -1410,10 +1390,10 @@ def select_review_items(
     return updated
 
 
-def run_newsbot_command(args: list[str]) -> int:
+def run_newsbot_command(args: list[str], *, env: dict[str, str] | None = None) -> int:
     command = [sys.executable, "-m", "newsbot.cli", *args]
     log_step("running: " + " ".join(command))
-    completed = subprocess.run(command, cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL, check=False)
+    completed = subprocess.run(command, cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL, env=env, check=False)
     log_step(f"command exited with code {completed.returncode}")
     return completed.returncode
 
@@ -2769,9 +2749,11 @@ def main(argv: list[str] | None = None) -> int:
     log_step(f"wrote payload: {output_path}")
     log_step(f"wrote Codex log: {codex_log_label}")
 
+    config_args = ["--config", str(config_path.resolve())]
+    input_args = ["--input", str(output_path.resolve())]
     if parsed.items:
         log_step("running validate-payload")
-        validate_code = run_newsbot_command(["validate-payload", "--input", str(output_path)])
+        validate_code = run_newsbot_command([*config_args, "validate-payload", *input_args])
         if validate_code != 0:
             log_step("validate-payload failed; not updating last-run state")
             return validate_code
@@ -2791,11 +2773,18 @@ def main(argv: list[str] | None = None) -> int:
         log_step("done; submit-review was not requested")
         return 0
 
-    submit_args = ["submit-review", "--input", str(output_path)]
+    submit_args = [*config_args, "--db", str(store.path.resolve()), "submit-review", *input_args]
     if args.submit_dry_run:
         submit_args.append("--dry-run")
+    submit_env = os.environ.copy()
+    if args.codex_bin != "codex":
+        submit_env["NEWSBOT_CODEX_BIN"] = args.codex_bin
+    if args.codex_model.strip():
+        submit_env["NEWSBOT_CODEX_MODEL"] = args.codex_model.strip()
+    if args.codex_reasoning_effort:
+        submit_env["NEWSBOT_CODEX_REASONING_EFFORT"] = args.codex_reasoning_effort
     log_step("running submit-review")
-    result = run_newsbot_command(submit_args)
+    result = run_newsbot_command(submit_args, env=submit_env)
     log_step("finished Codex payload generation workflow")
     return result
 

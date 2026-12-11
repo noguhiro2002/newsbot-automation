@@ -136,9 +136,11 @@ class ReviewBotWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_review_approval_then_preview_then_publish(self):
         event = interaction()
-        await self.bot._handle_weekly(event, self.draft.id, reason_codes=("high_impact", "technical_novelty"))
+        await self.bot._handle_weekly(event, self.draft.id, reason_codes=("politics", "company_news"))
         selected = self.store.get_draft(self.draft.id)
         self.assertEqual(selected.status, "final_ready")
+        profile = self.store.editorial_feedback_profile(topic=self.draft.topic, cadence=self.draft.cadence, lookback_weeks=12)
+        self.assertEqual(profile["examples"][0]["reason_codes"], ["politics", "company_news"])
         self.bot.send_channel_message.assert_not_awaited()
         self.assertIn("Preview Digest", [child.label for child in self.bot.review_view_for_draft(selected).children])
         await self.bot._handle_preview_digest(interaction(), self.draft.id)
@@ -150,6 +152,36 @@ class ReviewBotWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_channel_message.await_count, 3)
         await self.bot._handle_publish_digest(interaction(), self.draft.id)
         self.assertEqual(self.bot.send_channel_message.await_count, 3)
+
+    async def test_a_new_automatic_selection_requires_a_fresh_digest_preview(self):
+        await self.bot._handle_weekly(interaction(), self.draft.id, reason_codes=("high_impact",))
+        await self.bot._handle_preview_digest(interaction(), self.draft.id)
+        view = self.bot.send_channel_message.call_args.kwargs["view"]
+        old_publish_id = next(button.custom_id for button in view.children if button.label == "Publish Digest")
+        first = self.store.get_draft(self.draft.id)
+        second = add_draft(self.store, "automatic")
+        self.assertTrue(self.store.approve_weekly_automatically(
+            second, single_stage=True, scheduled_at=first.scheduled_at, example_id="past",
+            reason_codes=("high_impact",),
+        ))
+
+        for custom_id in (old_publish_id, f"nb:review:publish_digest:{first.id}"):
+            old_click = interaction()
+            old_click.type = discord.InteractionType.component
+            old_click.data = {"custom_id": custom_id}
+            await self.bot.on_interaction(old_click)
+            self.assertIn("out of date", old_click.followup.send.call_args.args[0])
+        self.assertEqual(self.bot.send_channel_message.await_count, 1)
+        self.assertEqual(self.store.get_draft(second.id).status, "final_ready")
+
+        await self.bot._handle_preview_digest(interaction(), first.id)
+        view = self.bot.send_channel_message.call_args.kwargs["view"]
+        new_click = interaction()
+        new_click.type = discord.InteractionType.component
+        new_click.data = {"custom_id": next(button.custom_id for button in view.children if button.label == "Publish Digest")}
+        await self.bot.on_interaction(new_click)
+        self.assertEqual(self.store.get_draft(first.id).status, "published")
+        self.assertEqual(self.store.get_draft(second.id).status, "published")
 
     async def test_two_stage_still_requires_final_item_approval(self):
         self.bot.weekly_review_mode = "two_stage"

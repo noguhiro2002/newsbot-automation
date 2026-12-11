@@ -29,7 +29,7 @@ Only users listed in `DISCORD_REVIEWER_USER_IDS` can use reviewer controls. If `
 
 `Edit Draft` can update title, body, category, tags, reviewer note, and source URL.
 
-Editorial decisions use checkboxes with reasons specific to the action. Approval reasons start with `high_impact`; rejection reasons such as `duplicate`, `commercial_signal`, and `already_covered` are not offered for approval. Select one or more reasons. Selecting `other` also requires a note. All selected reasons are stored as one editorial decision and included in feedback statistics. Existing single-reason records remain supported.
+`Approve Weekly` uses a dropdown for choosing one or more reasons and a single-line `Note`. Choose `politics` for political or policy news relevant to the topic and `company_news` for significant news about a leading company in the field. The other editorial forms use checkboxes. Select `other` with a note. Each submission counts as one editorial decision and contributes every selected reason to feedback statistics.
 
 `Rewrite Draft` opens a form with a separate model setting and optional writing preferences. Set `NEWSBOT_REWRITE_MODEL` to the model you want to use; this does not inherit any collection or phase model setting. If it is blank, enter a model in the form. The bot generates five titles and five bodies from the existing article and source evidence using Codex CLI. Read the five options, select a title and a body independently, check the combined preview, and click `Apply`. `Cancel` leaves the draft unchanged. Changes to the draft during generation/selection require generating new options before applying. The selection expires after ten minutes.
 
@@ -44,6 +44,14 @@ Set `NEWSBOT_WEEKLY_REVIEW_MODE=single_stage` in `.env` and restart the bot (rec
 The default `NEWSBOT_WEEKLY_REVIEW_MODE=two_stage` keeps the final per-article review described below. Changing the setting back does not revoke articles already selected for a digest.
 
 `Check Source` runs Codex CLI to verify the current source URL. If Codex finds a better replacement URL for the same article or event, the draft source URL is updated and the review message is refreshed.
+
+## Automatic Weekly Approval
+
+Set `NEWSBOT_AUTO_APPROVE_WEEKLY=true` in `.env` to enable automatic approval for new weekly candidates submitted by the CLI, Discord collection command, or scheduler. Recreate the relevant services after changing the environment in Docker Compose. The default is `false`.
+
+Codex uses the latest decisions by users in `DISCORD_REVIEWER_USER_IDS` for the same topic and weekly cadence. `NEWSBOT_FEEDBACK_LOOKBACK_WEEKS` sets the lookback and defaults to 12 weeks. The selection call uses `NEWSBOT_CODEX_BIN`, `NEWSBOT_CODEX_MODEL`, and `NEWSBOT_CODEX_REASONING_EFFORT`. Drafts without a clear match to an accepted example stay in manual review. The batch goes through manual review if there are no accepted examples, selection fails, or Codex takes more than ten minutes. The CLI logs the automatic approval count and SQLite records the cited example and reasons in `auto_approve_weekly` review actions.
+
+Review cards show automatic approvals. With `single_stage`, use `Preview Digest` to review the selection and `Cancel` to remove a draft. In `two_stage`, the auto-approved drafts go through final weekly review. A preview includes the candidates available when it was created. If that list changes, open a fresh preview before publishing.
 
 ## Final Weekly Review
 

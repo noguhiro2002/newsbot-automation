@@ -103,12 +103,15 @@ class DiscordBotClient:
         *,
         components: list[dict[str, Any]] | None = None,
         suppress_embeds: bool = True,
+        nonce: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"content": content}
         if suppress_embeds:
             payload["flags"] = 4
         if components:
             payload["components"] = components
+        if nonce:
+            payload.update(nonce=nonce, enforce_nonce=True)
         return self._request("POST", f"/channels/{channel_id}/messages", payload)
 
     def edit_message(

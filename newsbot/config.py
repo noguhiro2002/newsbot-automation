@@ -18,6 +18,29 @@ def weekly_review_mode() -> str:
     return mode
 
 
+def auto_approve_weekly_enabled() -> bool:
+    value = os.getenv("NEWSBOT_AUTO_APPROVE_WEEKLY", "").strip().casefold() or "false"
+    if value not in {"true", "false"}:
+        raise ValueError("NEWSBOT_AUTO_APPROVE_WEEKLY must be true or false")
+    return value == "true"
+
+
+def feedback_lookback_weeks(explicit_value: int | None = None) -> int:
+    if explicit_value is not None:
+        value = str(explicit_value)
+        source = "CLI"
+    else:
+        source = "NEWSBOT_FEEDBACK_LOOKBACK_WEEKS"
+        value = os.getenv(source, "").strip() or "12"
+    try:
+        weeks = int(value) if value.isdecimal() else 0
+    except ValueError:
+        weeks = 0
+    if weeks < 1:
+        raise ValueError(f"{source} must be an integer of 1 or greater; got: {value}")
+    return weeks
+
+
 @dataclass(frozen=True)
 class Destination:
     topic: str
